@@ -1,5 +1,9 @@
 use std::{
     pin::Pin,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
     task::ready,
     task::{Context, Poll},
 };
@@ -7,11 +11,12 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::endpoint::{ConnId, KcpEndpoint, KcpStreamReceiver};
+use crate::endpoint::{ConnId, KcpEndpoint, KcpStreamReceiver, RECV_EOF};
 
 pub struct KcpStream {
     sender: tokio_util::sync::PollSender<BytesMut>,
     receiver: KcpStreamReceiver,
+    recv_state: Arc<AtomicU8>,
     conn_id: ConnId,
     conn_data: Bytes,
 
@@ -28,11 +33,13 @@ impl std::fmt::Debug for KcpStream {
 
 impl KcpStream {
     pub fn new(endpoint: &KcpEndpoint, conn_id: ConnId) -> Option<Self> {
+        let recv_state = endpoint.conn_recv_state(conn_id)?;
         let (sender, receiver) = endpoint.conn_sender_receiver(conn_id)?;
         let conn_data = endpoint.conn_data(&conn_id)?;
         Some(Self {
             sender: tokio_util::sync::PollSender::new(sender),
             receiver,
+            recv_state,
             conn_id,
             conn_data,
 
@@ -55,6 +62,9 @@ impl AsyncRead for KcpStream {
         cx: &mut Context,
         buf: &mut ReadBuf,
     ) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let mut partial_recved = false;
         if let Some(partial_recv_buf) = &mut self.partial_recv_buf {
             assert!(!partial_recv_buf.is_empty());
@@ -90,7 +100,7 @@ impl AsyncRead for KcpStream {
                     }
                 }
                 Poll::Ready(None) => {
-                    if partial_recved {
+                    if partial_recved || self.recv_state.load(Ordering::Acquire) == RECV_EOF {
                         return Poll::Ready(Ok(()));
                     } else {
                         return Poll::Ready(Err(std::io::Error::new(

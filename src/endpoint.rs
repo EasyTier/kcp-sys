@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32},
+    atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
     Arc,
 };
 
@@ -25,6 +25,11 @@ pub type KcpPacketReceiver = Receiver<KcpPacket>;
 
 pub type KcpStreamSender = Sender<BytesMut>;
 pub type KcpStreamReceiver = Receiver<BytesMut>;
+
+const RECV_OPEN: u8 = 0;
+const RECV_FIN: u8 = 1;
+pub(crate) const RECV_EOF: u8 = 2;
+const RECV_RESET: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnId {
@@ -60,6 +65,7 @@ struct KcpConnectionInner {
 
     has_new_input: AtomicBool,
     waiting_new_send_window: AtomicBool,
+    recv_done: AtomicBool,
 }
 
 struct KcpConnection {
@@ -75,7 +81,7 @@ struct KcpConnection {
     recv_receiver: Option<Receiver<BytesMut>>,
 
     send_close_notifier: Arc<Notify>,
-    recv_closed: Arc<AtomicBool>,
+    recv_state: Arc<AtomicU8>,
 
     tasks: JoinSet<()>,
 }
@@ -98,6 +104,7 @@ impl KcpConnection {
 
                 has_new_input: AtomicBool::new(false),
                 waiting_new_send_window: AtomicBool::new(false),
+                recv_done: AtomicBool::new(false),
             }),
 
             send_sender: Some(send_sender),
@@ -107,7 +114,7 @@ impl KcpConnection {
             recv_receiver: Some(recv_receiver),
 
             send_close_notifier: Arc::new(Notify::new()),
-            recv_closed: Arc::new(AtomicBool::new(false)),
+            recv_state: Arc::new(AtomicU8::new(RECV_OPEN)),
 
             tasks: JoinSet::new(),
         })
@@ -131,7 +138,7 @@ impl KcpConnection {
         // kcp updater
         let inner = self.inner.clone();
         let kcp = self.kcp.clone();
-        let recv_closed = self.recv_closed.clone();
+        let recv_state = self.recv_state.clone();
         self.tasks.spawn(async move {
             loop {
                 let next_update_ms = kcp.lock().next_update_delay_ms();
@@ -150,7 +157,7 @@ impl KcpConnection {
                     inner.send_notifier.notify_one();
                 }
 
-                if recv_closed.load(std::sync::atomic::Ordering::Relaxed) {
+                if recv_state.load(Ordering::Acquire) != RECV_OPEN {
                     inner.recv_notifier.notify_one();
                 }
             }
@@ -207,13 +214,24 @@ impl KcpConnection {
         let inner = self.inner.clone();
         let conn_id = self.conn_id;
         let recv_sender = self.recv_sender.take().unwrap();
-        let recv_closed = self.recv_closed.clone();
+        let recv_state = self.recv_state.clone();
         self.tasks.spawn(
             async move {
                 let mut buf = BytesMut::new();
-                while !recv_closed.load(std::sync::atomic::Ordering::Relaxed) {
+                loop {
                     let peeksize = kcp.lock().peeksize();
                     if peeksize <= 0 {
+                        // FIN is sent only after KCP acknowledges all bytes. Drain
+                        // those bytes before publishing EOF to the stream.
+                        if recv_state.load(Ordering::Acquire) != RECV_OPEN {
+                            let _ = recv_state.compare_exchange(
+                                RECV_FIN,
+                                RECV_EOF,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                            break;
+                        }
                         tracing::trace!("recv nothing, wait for next update");
                         inner.recv_notifier.notified().await;
                         continue;
@@ -231,6 +249,7 @@ impl KcpConnection {
                     }
                 }
 
+                inner.recv_done.store(true, Ordering::Release);
                 tracing::debug!(?conn_id, "connection packet recv task done");
             }
             .instrument(tracing::trace_span!("recv_task", conn = ?conn_id)),
@@ -258,10 +277,22 @@ impl KcpConnection {
         self.send_close_notifier.clone()
     }
 
-    fn close_recv(&self) {
-        self.recv_closed
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+    fn close_recv(&self, reset: bool) {
+        if reset {
+            self.recv_state.store(RECV_RESET, Ordering::Release);
+        } else {
+            let _ = self.recv_state.compare_exchange(
+                RECV_OPEN,
+                RECV_FIN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
         self.inner.recv_notifier.notify_one();
+    }
+
+    fn recv_drained(&self) -> bool {
+        self.inner.recv_done.load(Ordering::Acquire)
     }
 }
 
@@ -364,13 +395,6 @@ impl KcpConnectionState {
         matches!(
             self.fsm,
             KcpConnectionFSM::PeerClosed | KcpConnectionFSM::Closed
-        )
-    }
-
-    fn is_local_closed(&self) -> bool {
-        matches!(
-            self.fsm,
-            KcpConnectionFSM::LocalClosed | KcpConnectionFSM::Closed
         )
     }
 
@@ -480,7 +504,7 @@ impl KcpEndpoint {
             let need_send_pong = data
                 .state_map
                 .get_mut(&conn_id)
-                .map(|x| !x.is_local_closed())
+                .map(|x| !x.is_closed())
                 .unwrap_or(false);
 
             let mut out_packet = packet.clone();
@@ -559,13 +583,11 @@ impl KcpEndpoint {
                         if state.is_peer_closed() {
                             tracing::debug!(?conv, "peer half closed, close recv");
                             if let Some(conn) = data.conn_map.get_mut(&conv) {
-                                conn.close_recv()
+                                conn.close_recv(packet.header().is_rst())
                             }
                         }
 
-                        if state.is_closed() {
-                            // state map will be cleaned by periodic task
-                            tracing::debug!(?conv, "connection closed, remove state");
+                        if state.is_closed() && packet.header().is_rst() {
                             data.conn_map.remove(&conv);
                         }
                     } else {
@@ -606,11 +628,24 @@ impl KcpEndpoint {
         let data = self.data.clone();
         self.tasks.spawn(async move {
             loop {
-                data.state_map.retain(|_, state| {
-                    !matches!(state.fsm, KcpConnectionFSM::Closed) && !state.is_pong_timeout()
-                });
-                data.conn_map
-                    .retain(|conn_id, _| data.state_map.contains_key(conn_id));
+                let expired = data
+                    .state_map
+                    .iter()
+                    .filter_map(|state| {
+                        let conn_id = *state.key();
+                        let closed = state.is_closed()
+                            && data
+                                .conn_map
+                                .get(&conn_id)
+                                .map(|conn| conn.recv_drained())
+                                .unwrap_or(true);
+                        (closed || state.is_pong_timeout()).then_some(conn_id)
+                    })
+                    .collect::<Vec<_>>();
+                for conn_id in expired {
+                    data.state_map.remove(&conn_id);
+                    data.conn_map.remove(&conn_id);
+                }
                 data.state_map.shrink_to_fit();
                 data.conn_map.shrink_to_fit();
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
@@ -673,7 +708,6 @@ impl KcpEndpoint {
 
             let close_ret = state.fsm.close(&mut out_packet);
             let cur_state = state.fsm;
-            let is_closed = state.is_closed();
             drop(state);
             match close_ret {
                 Ok(_) => {
@@ -685,9 +719,9 @@ impl KcpEndpoint {
                 }
             }
 
-            if is_closed {
-                data.conn_map.remove(&conn_id);
-            }
+            // A peer FIN may arrive while acknowledged bytes are still waiting
+            // for the application. The periodic task removes the connection
+            // once its receive task has drained them.
 
             tracing::debug!(?conn_id, ?cur_state, "connection close watcher done");
         });
@@ -713,6 +747,10 @@ impl KcpEndpoint {
     ) -> Option<(KcpStreamSender, KcpStreamReceiver)> {
         let mut conn = self.data.conn_map.get_mut(&conn_id)?;
         Some((conn.send_sender(), conn.recv_receiver()))
+    }
+
+    pub(crate) fn conn_recv_state(&self, conn_id: ConnId) -> Option<Arc<AtomicU8>> {
+        Some(self.data.conn_map.get(&conn_id)?.recv_state.clone())
     }
 
     pub fn conn_data(&self, conn_id: &ConnId) -> Option<Bytes> {
@@ -956,5 +994,151 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn test_stream_half_close_drains_buffered_data_and_response() {
+        use crate::stream::KcpStream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, server, _tasks) = prepare_test().await;
+        let (connected, accepted) = tokio::join!(
+            client.connect(std::time::Duration::from_secs(1), 1, 2, Bytes::new()),
+            server.accept(),
+        );
+        let id = connected.unwrap();
+        assert_eq!(accepted.unwrap(), id);
+        let mut client_stream = KcpStream::new(&client, id).unwrap();
+        let mut server_stream = KcpStream::new(&server, id).unwrap();
+        timeout(std::time::Duration::from_secs(10), async {
+            let expected = vec![42; 200 * 1024];
+            for chunk in expected.chunks(1024) {
+                client_stream.write_all(chunk).await.unwrap();
+            }
+            client_stream.shutdown().await.unwrap();
+            while !server.data.state_map.get(&id).unwrap().is_peer_closed() {
+                tokio::task::yield_now().await;
+            }
+            let mut request = Vec::new();
+            server_stream.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, expected);
+            server_stream
+                .write_all(b"response after EOF")
+                .await
+                .unwrap();
+            server_stream.shutdown().await.unwrap();
+            let mut response = Vec::new();
+            client_stream.read_to_end(&mut response).await.unwrap();
+            assert_eq!(response, b"response after EOF");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_simultaneous_shutdown_drains_both_directions() {
+        use crate::stream::KcpStream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, server, _tasks) = prepare_test().await;
+        let (connected, accepted) = tokio::join!(
+            client.connect(std::time::Duration::from_secs(1), 1, 2, Bytes::new()),
+            server.accept(),
+        );
+        let id = connected.unwrap();
+        assert_eq!(accepted.unwrap(), id);
+        let mut client_stream = KcpStream::new(&client, id).unwrap();
+        let mut server_stream = KcpStream::new(&server, id).unwrap();
+        timeout(std::time::Duration::from_secs(15), async {
+            for _ in 0..200 {
+                client_stream.write_all(&[1; 1024]).await.unwrap();
+                server_stream.write_all(&[2; 1024]).await.unwrap();
+            }
+            client_stream.shutdown().await.unwrap();
+            server_stream.shutdown().await.unwrap();
+            while !client.data.state_map.get(&id).unwrap().is_closed()
+                || !server.data.state_map.get(&id).unwrap().is_closed()
+            {
+                tokio::task::yield_now().await;
+            }
+            // Let periodic cleanup run while both application receive queues
+            // are still full and the connection has reached Closed.
+            tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+            let mut client_response = Vec::new();
+            let mut server_request = Vec::new();
+            client_stream
+                .read_to_end(&mut client_response)
+                .await
+                .unwrap();
+            server_stream
+                .read_to_end(&mut server_request)
+                .await
+                .unwrap();
+            assert_eq!(client_response, vec![2; 200 * 1024]);
+            assert_eq!(server_request, vec![1; 200 * 1024]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_half_closed_connection_answers_ping() {
+        let (client, server, _tasks) = prepare_test().await;
+        let (connected, accepted) = tokio::join!(
+            client.connect(std::time::Duration::from_secs(1), 1, 2, Bytes::new()),
+            server.accept(),
+        );
+        let id = connected.unwrap();
+        assert_eq!(accepted.unwrap(), id);
+        let (sender, _receiver) = client.conn_sender_receiver(id).unwrap();
+        drop(sender);
+        timeout(std::time::Duration::from_secs(1), async {
+            while !matches!(
+                client.data.state_map.get(&id).unwrap().fsm,
+                KcpConnectionFSM::LocalClosed
+            ) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut ping = KcpPacket::new(0);
+        id.fill_packet_header(&mut ping);
+        ping.mut_header().set_ping(true);
+        let (output, mut received) = tokio::sync::mpsc::channel(1);
+        assert!(KcpEndpoint::try_handle_pingpong(&client.data, &ping, &output).await);
+        let pong = received.recv().await.unwrap();
+        assert!(pong.header().is_pong());
+        assert!(!pong.header().is_rst());
+    }
+
+    #[tokio::test]
+    async fn test_reset_and_endpoint_drop_are_read_errors() {
+        use crate::stream::KcpStream;
+        use tokio::io::AsyncReadExt;
+        for reset in [false, true] {
+            let (client, server, _tasks) = prepare_test().await;
+            let (connected, accepted) = tokio::join!(
+                client.connect(std::time::Duration::from_secs(1), 1, 2, Bytes::new()),
+                server.accept(),
+            );
+            let id = connected.unwrap();
+            assert_eq!(accepted.unwrap(), id);
+            let mut stream = KcpStream::new(&server, id).unwrap();
+            let reader =
+                tokio::spawn(async move { stream.read(&mut [0; 1]).await.unwrap_err().kind() });
+            tokio::task::yield_now().await;
+            if reset {
+                let mut packet = KcpPacket::new(0);
+                id.fill_packet_header(&mut packet);
+                packet.mut_header().set_rst(true);
+                server.input_sender().send(packet).await.unwrap();
+            } else {
+                drop(server);
+            }
+            let error = timeout(std::time::Duration::from_secs(1), reader)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(error, std::io::ErrorKind::BrokenPipe);
+        }
     }
 }
