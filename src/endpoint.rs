@@ -318,6 +318,7 @@ struct KcpConnectionState {
     notify: Arc<Notify>,
     conn_data: Bytes,
     last_pong: std::time::Instant,
+    pending_accept: bool,
 }
 
 impl std::fmt::Debug for KcpConnectionState {
@@ -335,6 +336,7 @@ impl KcpConnectionState {
             notify: Arc::new(Notify::new()),
             conn_data: Bytes::new(),
             last_pong: std::time::Instant::now(),
+            pending_accept: false,
         }
     }
 
@@ -540,14 +542,17 @@ impl KcpEndpoint {
                     let state = state_ref.as_deref_mut();
                     let mut out_packet: Option<KcpPacket> = None;
                     if let Some(state) = state {
-                        let prev_established = state.is_established();
+                        let was_syn_received = matches!(state.fsm, KcpConnectionFSM::SynReceived);
                         let ret = state.handle_packet(&packet);
                         tracing::trace!(?conv, ?state, "handle packet for conn, ret: {:?}", ret);
                         if let Ok(pkt) = ret {
                             out_packet = pkt;
                         }
 
-                        if !prev_established && state.is_established() {
+                        if was_syn_received && state.is_established() {
+                            // The channel is only a notification; retain ownership of
+                            // every pending accept even when its capacity is exhausted.
+                            state.pending_accept = true;
                             let _ = new_conn_sender.try_send(conv);
                         }
 
@@ -774,19 +779,39 @@ impl KcpEndpoint {
     }
 
     pub async fn accept(&self) -> Result<ConnId, Error> {
-        let conn_receiver = self.new_conn_receiver.clone();
+        let mut conn_receiver = self.new_conn_receiver.lock().await;
 
         loop {
-            let Some(conn_id) = conn_receiver.lock().await.recv().await else {
-                return Err(Error::Shutdown);
+            // Drain notifications first so the normal path does not scan the map.
+            // A full channel can coalesce notifications, but cannot lose the
+            // pending connection recorded in the state map.
+            let conn_id = match conn_receiver.try_recv() {
+                Ok(conn_id) => conn_id,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    return Err(Error::Shutdown);
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    let pending = self
+                        .data
+                        .state_map
+                        .iter()
+                        .find_map(|state| state.pending_accept.then_some(*state.key()));
+                    if let Some(conn_id) = pending {
+                        conn_id
+                    } else {
+                        conn_receiver.recv().await.ok_or(Error::Shutdown)?
+                    }
+                }
             };
 
-            let Some(state) = self.data.state_map.get(&conn_id) else {
-                tracing::debug!(?conn_id, "no state for conn, ignore");
+            let Some(mut state) = self.data.state_map.get_mut(&conn_id) else {
                 continue;
             };
-
-            if matches!(state.fsm, KcpConnectionFSM::Established) {
+            if !state.pending_accept {
+                continue;
+            }
+            state.pending_accept = false;
+            if state.is_established() {
                 self.add_conn(conn_id)?;
                 return Ok(conn_id);
             }
@@ -890,5 +915,46 @@ mod tests {
         drop(server_endpoint);
 
         t.join_all().await;
+    }
+
+    #[tokio::test]
+    async fn test_accept_after_burst_exceeds_notification_capacity() {
+        let (client, server, _tasks) = prepare_test().await;
+        let mut connected = std::collections::HashSet::new();
+        for _ in 0..32 {
+            connected.insert(
+                client
+                    .connect(std::time::Duration::from_secs(1), 1, 2, Bytes::new())
+                    .await
+                    .unwrap(),
+            );
+        }
+        timeout(std::time::Duration::from_secs(1), async {
+            while server
+                .data
+                .state_map
+                .iter()
+                .filter(|state| state.is_established())
+                .count()
+                != 32
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for _ in 0..32 {
+            let id = timeout(std::time::Duration::from_secs(1), server.accept())
+                .await
+                .expect("established connection lost by accept")
+                .unwrap();
+            assert!(connected.remove(&id), "connection accepted twice");
+        }
+        assert!(connected.is_empty());
+        assert!(
+            timeout(std::time::Duration::from_millis(20), client.accept())
+                .await
+                .is_err()
+        );
     }
 }
