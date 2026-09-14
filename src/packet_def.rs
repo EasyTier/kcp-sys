@@ -15,6 +15,7 @@ bitflags::bitflags! {
 
         const PING = 0b0010_0000;
         const PONG = 0b0100_0000;
+        const FIN_ACK = 0b1000_0000;
 
         const _ = !0;
     }
@@ -31,6 +32,27 @@ pub struct KcpPacketHeader {
 }
 
 impl KcpPacketHeader {
+    pub(crate) fn flags(&self) -> u8 {
+        self.flag
+    }
+    pub fn version(&self) -> u8 {
+        self.rsv
+    }
+
+    pub fn set_version(&mut self, version: u8) -> &mut Self {
+        self.rsv = version;
+        self
+    }
+
+    pub fn is_fin_ack(&self) -> bool {
+        self.flag == KcpPacketHeaderFlags::FIN_ACK.bits()
+    }
+
+    pub fn set_fin_ack(&mut self) -> &mut Self {
+        self.flag = KcpPacketHeaderFlags::FIN_ACK.bits();
+        self
+    }
+
     pub fn conv(&self) -> u32 {
         self.conv.into()
     }
@@ -185,6 +207,7 @@ impl std::fmt::Debug for KcpPacketHeader {
             .field("src_session_id", &self.src_session_id())
             .field("dst_session_id", &self.dst_session_id())
             .field("flag", &KcpPacketHeaderFlags::from_bits(self.flag).unwrap())
+            .field("version", &self.version())
             .finish()
     }
 }

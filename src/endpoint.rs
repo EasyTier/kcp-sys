@@ -2,12 +2,17 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
     Arc,
 };
+use std::time::Duration;
 
-use anyhow::Context;
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use tokio::{select, sync::Notify, task::JoinSet, time::timeout};
+use tokio::{
+    select,
+    sync::Notify,
+    task::JoinSet,
+    time::{timeout, Instant},
+};
 use tracing::Instrument;
 
 use crate::{
@@ -30,6 +35,32 @@ const RECV_OPEN: u8 = 0;
 const RECV_FIN: u8 = 1;
 pub(crate) const RECV_EOF: u8 = 2;
 const RECV_RESET: u8 = 3;
+
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
+const CONTROL_RETRY: Duration = Duration::from_millis(200);
+const CLOSE_RETENTION: Duration = Duration::from_secs(65);
+const REPLY_SYN_ACK: u8 = 1;
+const REPLY_ACK: u8 = 2;
+const REPLY_FIN_ACK: u8 = 4;
+
+struct PendingControl {
+    packet: KcpPacket,
+    next_send: Instant,
+    deadline: Instant,
+    interval: Duration,
+}
+
+impl PendingControl {
+    fn new(packet: KcpPacket, duration: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            packet,
+            next_send: now,
+            deadline: now + duration,
+            interval: CONTROL_RETRY,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnId {
@@ -120,14 +151,18 @@ impl KcpConnection {
         })
     }
 
-    pub fn run(&mut self, output_sender: KcpPakcetSender) {
+    pub fn run(&mut self, output_sender: KcpPakcetSender, version: u8) {
         let conn_id = self.conn_id;
         self.kcp
             .lock()
             .set_output_cb(Box::new(move |conv, data: BytesMut| {
                 let mut kcp_packet = KcpPacket::new_with_payload(&data);
                 conn_id.fill_packet_header(&mut kcp_packet);
-                kcp_packet.mut_header().set_data(true).set_ack(true);
+                kcp_packet
+                    .mut_header()
+                    .set_data(true)
+                    .set_ack(true)
+                    .set_version(version);
                 tracing::trace!(?conv, "sending output data: {:?}", kcp_packet);
                 if let Err(e) = output_sender.try_send(kcp_packet) {
                     tracing::debug!(?e, ?conn_id, "send output data failed");
@@ -353,6 +388,15 @@ struct KcpConnectionState {
     conn_data: Bytes,
     last_pong: std::time::Instant,
     pending_accept: bool,
+    version: u8,
+    control: Option<PendingControl>,
+    replies: u8,
+    reply_deadline: Option<Instant>,
+    next_reply: Instant,
+    fin_sent: bool,
+    fin_acked: bool,
+    closed_until: Option<Instant>,
+    reset: bool,
 }
 
 impl std::fmt::Debug for KcpConnectionState {
@@ -371,11 +415,55 @@ impl KcpConnectionState {
             conn_data: Bytes::new(),
             last_pong: std::time::Instant::now(),
             pending_accept: false,
+            version: 0,
+            control: None,
+            replies: 0,
+            reply_deadline: None,
+            next_reply: Instant::now(),
+            fin_sent: false,
+            fin_acked: false,
+            closed_until: None,
+            reset: false,
         }
+    }
+
+    fn reply(&mut self, reply: u8) {
+        if self.replies == 0 {
+            self.reply_deadline = Some(Instant::now() + CONTROL_TIMEOUT);
+            self.next_reply = Instant::now();
+        }
+        self.replies |= reply;
+    }
+
+    fn accepts(&self, packet: &KcpPacket) -> bool {
+        if self.version == 0 {
+            return !packet.header().is_fin_ack();
+        }
+        let hdr = packet.header();
+        if !Self::valid_reliable_packet(packet) {
+            return false;
+        }
+        if matches!(self.fsm, KcpConnectionFSM::SynSent) {
+            return hdr.version() <= 1 && (Self::is_syn_ack(packet) || hdr.is_rst());
+        }
+        hdr.version() == 1
+    }
+
+    fn valid_reliable_packet(packet: &KcpPacket) -> bool {
+        let flags = packet.header().flags();
+        matches!(flags, 1 | 3 | 4 | 10 | 16 | 32 | 96 | 128)
+            && (matches!(flags, 1 | 10) || packet.payload().is_empty())
+    }
+
+    fn is_syn_ack(packet: &KcpPacket) -> bool {
+        packet.header().flags() == 3 && packet.payload().is_empty()
     }
 
     fn handle_packet(&mut self, packet: &KcpPacket) -> Result<Option<KcpPacket>, Error> {
         self.notify_pong();
+        if self.version == 1 {
+            return self.handle_reliable_packet(packet);
+        }
         let mut out_packet = None;
         let old_state = self.fsm;
         let _ = self.fsm.handle_packet(packet, &mut out_packet);
@@ -384,6 +472,80 @@ impl KcpConnectionState {
             return Ok(out_packet);
         }
         Ok(None)
+    }
+
+    fn handle_reliable_packet(&mut self, packet: &KcpPacket) -> Result<Option<KcpPacket>, Error> {
+        let hdr = packet.header();
+        if self.closed_until.is_some() {
+            if hdr.is_fin() && packet.payload().is_empty() {
+                self.reply(REPLY_FIN_ACK);
+            }
+            return Ok(None);
+        }
+        if hdr.is_fin_ack() {
+            if packet.payload().is_empty() && self.fin_sent {
+                self.fin_acked = true;
+                self.control = None;
+            }
+            return Ok(None);
+        }
+        if Self::is_syn_ack(packet) {
+            if matches!(self.fsm, KcpConnectionFSM::SynSent) {
+                self.version = hdr.version();
+                self.control = None;
+                let mut out = None;
+                self.fsm.handle_packet(packet, &mut out)?;
+                self.notify.notify_one();
+                if self.version == 0 {
+                    return Ok(out);
+                }
+            }
+            self.reply(REPLY_ACK);
+            return Ok(None);
+        }
+        if hdr.is_syn()
+            && !hdr.is_ack()
+            && !hdr.is_data()
+            && !hdr.is_fin()
+            && !hdr.is_rst()
+            && packet.payload() == self.conn_data.as_ref()
+        {
+            self.reply(REPLY_SYN_ACK);
+            return Ok(None);
+        }
+        if hdr.is_fin()
+            && !hdr.is_syn()
+            && !hdr.is_ack()
+            && !hdr.is_data()
+            && !hdr.is_rst()
+            && packet.payload().is_empty()
+        {
+            if matches!(self.fsm, KcpConnectionFSM::SynReceived) {
+                // Empty streams can close before their final handshake ACK arrives.
+                self.fsm = KcpConnectionFSM::PeerClosed;
+                self.control = None;
+            } else if matches!(self.fsm, KcpConnectionFSM::Established) {
+                self.fsm = KcpConnectionFSM::PeerClosed;
+            } else if matches!(self.fsm, KcpConnectionFSM::LocalClosed) {
+                self.fsm = KcpConnectionFSM::Closed;
+            }
+            self.reply(REPLY_FIN_ACK);
+            return Ok(None);
+        }
+        let old = self.fsm;
+        let mut out = None;
+        let ret = self.fsm.handle_packet(packet, &mut out);
+        if hdr.is_rst() {
+            self.reset = true;
+        }
+        if old != self.fsm {
+            if matches!(old, KcpConnectionFSM::SynReceived) || hdr.is_rst() {
+                self.control = None;
+            }
+            self.notify.notify_one();
+        }
+        ret?;
+        Ok(out)
     }
 
     fn notify(&self) -> Arc<Notify> {
@@ -416,12 +578,85 @@ impl KcpConnectionState {
     fn is_pong_timeout(&self) -> bool {
         self.last_pong.elapsed() > std::time::Duration::from_secs(60)
     }
+
+    fn poll_control(&mut self, conn_id: ConnId, output: &KcpPakcetSender, now: Instant) -> Instant {
+        let mut next = now + Duration::from_secs(10);
+        if let Some(control) = self.control.as_mut() {
+            if now >= control.deadline {
+                tracing::debug!(?conn_id, packet = ?control.packet.header(), "control request timed out");
+                self.reset = true;
+                return now;
+            }
+            if now >= control.next_send {
+                match output.try_send(control.packet.clone()) {
+                    Ok(()) => {
+                        self.fin_sent |= control.packet.header().is_fin();
+                        control.next_send = now + control.interval;
+                        control.interval = (control.interval * 2).min(Duration::from_secs(2));
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        control.next_send = now + Duration::from_millis(25);
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        self.reset = true;
+                        return now;
+                    }
+                }
+            }
+            next = next.min(control.next_send).min(control.deadline);
+        }
+        if let Some(deadline) = self.reply_deadline {
+            if now >= deadline {
+                self.replies = 0;
+                self.reply_deadline = None;
+            } else {
+                if now >= self.next_reply {
+                    for reply in [REPLY_SYN_ACK, REPLY_ACK, REPLY_FIN_ACK] {
+                        if self.replies & reply == 0 {
+                            continue;
+                        }
+                        let mut packet = KcpPacket::new(0);
+                        conn_id.fill_packet_header(&mut packet);
+                        packet.mut_header().set_version(1);
+                        match reply {
+                            REPLY_SYN_ACK => {
+                                packet.mut_header().set_syn(true).set_ack(true);
+                            }
+                            REPLY_ACK => {
+                                packet.mut_header().set_ack(true).set_data(true);
+                            }
+                            REPLY_FIN_ACK => {
+                                packet.mut_header().set_fin_ack();
+                            }
+                            _ => unreachable!(),
+                        }
+                        match output.try_send(packet) {
+                            Ok(()) => self.replies &= !reply,
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => break,
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                self.reset = true;
+                                return now;
+                            }
+                        }
+                    }
+                    self.next_reply = now + Duration::from_millis(25);
+                }
+                if self.replies == 0 {
+                    self.reply_deadline = None;
+                } else {
+                    next = next.min(self.next_reply).min(deadline);
+                }
+            }
+        }
+        next
+    }
 }
 
 struct KcpEndpointData {
     cur_conv: AtomicU32,
     conn_map: DashMap<ConnId, KcpConnection>,
     state_map: DashMap<ConnId, KcpConnectionState>,
+    control_notify: Notify,
 }
 
 impl KcpEndpointData {
@@ -430,7 +665,34 @@ impl KcpEndpointData {
             cur_conv: AtomicU32::new(rand::random()),
             conn_map: DashMap::new(),
             state_map: DashMap::new(),
+            control_notify: Notify::new(),
         }
+    }
+}
+
+struct Connecting<'a> {
+    data: &'a KcpEndpointData,
+    conn_id: ConnId,
+    notify: Arc<Notify>,
+    complete: bool,
+}
+
+impl Drop for Connecting<'_> {
+    fn drop(&mut self) {
+        if self.complete {
+            return;
+        }
+        if let dashmap::mapref::entry::Entry::Occupied(entry) =
+            self.data.state_map.entry(self.conn_id)
+        {
+            if Arc::ptr_eq(&entry.get().notify, &self.notify) {
+                if let Some((_, conn)) = self.data.conn_map.remove(&self.conn_id) {
+                    conn.close_recv(true);
+                }
+                entry.remove();
+            }
+        }
+        self.data.control_notify.notify_one();
     }
 }
 
@@ -519,8 +781,13 @@ impl KcpEndpoint {
             };
 
             tracing::trace!("sending pong packet: {:?}", out_packet);
-            let ret = output_sender.send(out_packet).await;
-            if let Err(e) = ret {
+            if hdr.version() == 1 {
+                // Heartbeats are periodic; a full output queue must not stall
+                // control input and prevent ACK/FIN processing.
+                if let Err(e) = output_sender.try_send(out_packet) {
+                    tracing::debug!(?e, "send pong packet failed");
+                }
+            } else if let Err(e) = output_sender.send(out_packet).await {
                 tracing::error!(?e, "send pong packet failed");
             }
         }
@@ -544,6 +811,26 @@ impl KcpEndpoint {
             async move {
                 while let Some(packet) = input_receiver.recv().await {
                     tracing::trace!("recv packet: {:?}", packet);
+                    let conv = ConnId::from(&packet);
+                    if let Some(mut state) = data.state_map.get_mut(&conv) {
+                        if matches!(state.fsm, KcpConnectionFSM::SynSent)
+                            && KcpConnectionState::is_syn_ack(&packet)
+                            && packet.header().version() > 1
+                        {
+                            state.version = packet.header().version();
+                            state.fsm = KcpConnectionFSM::Closed;
+                            state.control = None;
+                            state.notify.notify_one();
+                            continue;
+                        }
+                        if !state.accepts(&packet)
+                            || (state.version == 1
+                                && state.is_closed()
+                                && packet.header().is_ping())
+                        {
+                            continue;
+                        }
+                    }
                     if Self::try_handle_pingpong(&data, &packet, &output_sender).await {
                         continue;
                     }
@@ -576,7 +863,10 @@ impl KcpEndpoint {
                             out_packet = pkt;
                         }
 
-                        if was_syn_received && state.is_established() {
+                        if was_syn_received
+                            && (state.is_established()
+                                || matches!(state.fsm, KcpConnectionFSM::PeerClosed))
+                        {
                             // The channel is only a notification; retain ownership of
                             // every pending accept even when its capacity is exhausted.
                             state.pending_accept = true;
@@ -593,7 +883,20 @@ impl KcpEndpoint {
                         if state.is_closed() && packet.header().is_rst() {
                             data.conn_map.remove(&conv);
                         }
+                        if state.version == 1
+                            && (state.replies != 0
+                                || state.reset
+                                || was_syn_received
+                                || packet.header().is_fin_ack())
+                        {
+                            data.control_notify.notify_one();
+                        }
                     } else {
+                        if packet.header().version() == 1
+                            && !KcpConnectionState::valid_reliable_packet(&packet)
+                        {
+                            continue;
+                        }
                         if packet.header().is_rst() {
                             tracing::debug!(?conv, "reset packet for conn, but no state");
                             continue;
@@ -609,6 +912,15 @@ impl KcpEndpoint {
                         if res.is_ok() {
                             let mut conn_state = KcpConnectionState::new(tmp_fsm);
                             conn_state.set_data(packet.payload().to_vec().into());
+                            if packet.header().version() == 1 && packet.header().flags() == 1 {
+                                conn_state.version = 1;
+                                let mut response = out_packet.take().unwrap();
+                                conv.fill_packet_header(&mut response);
+                                response.mut_header().set_version(1);
+                                conn_state.control =
+                                    Some(PendingControl::new(response, CONTROL_TIMEOUT));
+                                data.control_notify.notify_one();
+                            }
                             data.state_map.insert(conv, conn_state);
                         }
                     }
@@ -616,6 +928,9 @@ impl KcpEndpoint {
                     drop(state_ref);
                     if let Some(mut out_packet) = out_packet {
                         conv.fill_packet_header(&mut out_packet);
+                        if packet.header().version() == 1 && packet.header().flags() != 1 {
+                            out_packet.mut_header().set_version(1);
+                        }
                         tracing::trace!(?conv, ?out_packet, "sending output packet");
                         let ret = output_sender.send(out_packet).await;
                         if let Err(e) = ret {
@@ -627,11 +942,18 @@ impl KcpEndpoint {
             .instrument(tracing::trace_span!("recv_task", id = self.id)),
         );
 
-        // conn clean task
+        // Connection cleanup and control retransmission share one deadline loop.
         let data = self.data.clone();
+        let output_sender = self.output_sender.clone();
         self.tasks.spawn(async move {
+            let mut next_cleanup = Instant::now();
             loop {
-                let mut expired = Vec::new();
+                let now = Instant::now();
+                let cleanup = now >= next_cleanup;
+                if cleanup {
+                    next_cleanup = now + Duration::from_secs(10);
+                }
+                let mut next = next_cleanup;
                 data.state_map.retain(|conn_id, state| {
                     let closed = state.is_closed()
                         && data
@@ -639,19 +961,45 @@ impl KcpEndpoint {
                             .get(conn_id)
                             .map(|conn| conn.recv_drained())
                             .unwrap_or(true);
-                    if closed || state.is_pong_timeout() {
-                        expired.push(*conn_id);
-                        false
-                    } else {
-                        true
+                    let mut remove = false;
+                    if state.version == 1 {
+                        if closed && state.fin_acked && state.closed_until.is_none() {
+                            data.conn_map.remove(conn_id);
+                            state.closed_until = Some(now + CLOSE_RETENTION);
+                        }
+                        if let Some(until) = state.closed_until {
+                            remove = now >= until;
+                            next = next.min(until);
+                        } else if cleanup && state.is_pong_timeout() {
+                            state.reset = true;
+                        }
+                        if !remove && !state.reset {
+                            next = next.min(state.poll_control(*conn_id, &output_sender, now));
+                        }
+                        remove |= state.reset;
+                    } else if cleanup {
+                        remove = closed || state.is_pong_timeout();
                     }
+                    if remove {
+                        state.notify.notify_one();
+                        // Keep state -> connection lock order and prevent ID reuse
+                        // until its old data object has also been removed.
+                        if let Some((_, conn)) = data.conn_map.remove(conn_id) {
+                            if state.reset || !closed {
+                                conn.close_recv(true);
+                            }
+                        }
+                    }
+                    !remove
                 });
-                for conn_id in expired {
-                    data.conn_map.remove(&conn_id);
+                if cleanup {
+                    data.state_map.shrink_to_fit();
+                    data.conn_map.shrink_to_fit();
                 }
-                data.state_map.shrink_to_fit();
-                data.conn_map.shrink_to_fit();
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                select! {
+                    _ = tokio::time::sleep_until(next) => {}
+                    _ = data.control_notify.notified() => {}
+                }
             }
         });
 
@@ -677,7 +1025,10 @@ impl KcpEndpoint {
                         }
                         let mut out_packet = KcpPacket::new(0);
                         conn_id.fill_packet_header(&mut out_packet);
-                        out_packet.mut_header().set_ping(true);
+                        out_packet
+                            .mut_header()
+                            .set_ping(true)
+                            .set_version(state.version);
                         Some(out_packet)
                     })
                     .collect::<Vec<_>>();
@@ -695,13 +1046,13 @@ impl KcpEndpoint {
         });
     }
 
-    fn add_conn(&self, conn_id: ConnId, peer_closed: bool) -> Result<(), Error> {
+    fn add_conn(&self, conn_id: ConnId, peer_closed: bool, version: u8) -> Result<(), Error> {
         let mut conn = KcpConnection::new(conn_id)?;
         // A peer may send FIN before the application claims the connection.
         if peer_closed {
             conn.close_recv(false);
         }
-        conn.run(self.output_sender.clone());
+        conn.run(self.output_sender.clone(), version);
 
         let data = self.data.clone();
         let close_notifier = conn.send_close_notifier();
@@ -720,8 +1071,21 @@ impl KcpEndpoint {
                 return;
             };
 
+            if state.version == 1 && (state.reset || state.closed_until.is_some()) {
+                return;
+            }
+
             let close_ret = state.fsm.close(&mut out_packet);
             let cur_state = state.fsm;
+            if state.version == 1 && !state.reset && state.closed_until.is_none() {
+                conn_id.fill_packet_header(&mut out_packet);
+                out_packet.mut_header().set_version(1);
+                state.control = Some(PendingControl::new(out_packet, CONTROL_TIMEOUT));
+                drop(state);
+                data.control_notify.notify_one();
+                tracing::debug!(?conn_id, ?cur_state, "waiting for FIN acknowledgement");
+                return;
+            }
             drop(state);
             match close_ret {
                 Ok(_) => {
@@ -781,7 +1145,8 @@ impl KcpEndpoint {
         conn_data: Bytes,
     ) -> Result<ConnId, Error> {
         let mut out_packet = KcpPacket::new_with_payload(&conn_data);
-        let conn_id = loop {
+        let fsm = KcpConnectionFSM::connect(&mut out_packet);
+        let (conn_id, notify, deadline) = loop {
             let conv_cand = self
                 .data
                 .cur_conv
@@ -791,43 +1156,51 @@ impl KcpEndpoint {
                 src_session_id,
                 dst_session_id,
             };
-            if !self.data.state_map.contains_key(&conn_id) {
-                break conn_id;
+            if let dashmap::mapref::entry::Entry::Vacant(entry) = self.data.state_map.entry(conn_id)
+            {
+                let mut state = KcpConnectionState::new(fsm);
+                state.set_data(conn_data.clone());
+                let notify = state.notify();
+                conn_id.fill_packet_header(&mut out_packet);
+                out_packet.mut_header().set_version(1);
+                state.version = 1;
+                state.control = Some(PendingControl::new(out_packet, timeout_dur));
+                let deadline = state.control.as_ref().unwrap().deadline;
+                entry.insert(state);
+                break (conn_id, notify, deadline);
             }
         };
-
-        let fsm = KcpConnectionFSM::connect(&mut out_packet);
-        let mut state = KcpConnectionState::new(fsm);
-        state.set_data(conn_data);
-        let notify = state.notify();
-        self.data.state_map.insert(conn_id, state);
-
-        conn_id.fill_packet_header(&mut out_packet);
-
-        tracing::trace!(?conn_id, "connect packet: {:?}", out_packet);
-        self.output_sender
-            .send(out_packet)
-            .await
-            .with_context(|| "send connect packet failed")?;
-
+        let mut connecting = Connecting {
+            data: &self.data,
+            conn_id,
+            notify: notify.clone(),
+            complete: false,
+        };
+        self.data.control_notify.notify_one();
         if timeout(timeout_dur, notify.notified()).await.is_err() {
-            self.data.state_map.remove(&conn_id);
+            return Err(Error::ConnectTimeout);
+        }
+
+        if Instant::now() >= deadline {
             return Err(Error::ConnectTimeout);
         }
 
         if let Some(state) = self.data.state_map.get(&conn_id) {
             tracing::debug!(?conn_id, ?state, "connect done, checkin state");
+            if state.version > 1 {
+                return Err(Error::InvalidProtocolVersion(state.version));
+            }
             if matches!(
                 state.fsm,
                 KcpConnectionFSM::Established | KcpConnectionFSM::PeerClosed
             ) {
-                self.add_conn(conn_id, state.is_peer_closed())?;
+                self.add_conn(conn_id, state.is_peer_closed(), state.version)?;
+                connecting.complete = true;
                 return Ok(conn_id);
             } else {
                 drop(state);
-                self.data.state_map.remove(&conn_id);
             }
-            // if task aborted, the state map will be cleaned by periodic task
+            // The connecting guard also cleans up if this future is cancelled.
         }
 
         return Err(anyhow::anyhow!("connect failed").into());
@@ -870,7 +1243,7 @@ impl KcpEndpoint {
                 state.fsm,
                 KcpConnectionFSM::Established | KcpConnectionFSM::PeerClosed
             ) {
-                self.add_conn(conn_id, state.is_peer_closed())?;
+                self.add_conn(conn_id, state.is_peer_closed(), state.version)?;
                 return Ok(conn_id);
             }
         }
@@ -879,6 +1252,7 @@ impl KcpEndpoint {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
     use tracing::level_filters::LevelFilter;
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer as _};
 
@@ -920,6 +1294,146 @@ mod tests {
         });
 
         (client_endpoint, server_endpoint, t)
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_connect_releases_state() {
+        let mut endpoint = KcpEndpoint::new();
+        endpoint.run().await;
+        assert!(timeout(
+            Duration::from_millis(5),
+            endpoint.connect(CONTROL_TIMEOUT, 1, 2, Bytes::new(),)
+        )
+        .await
+        .is_err());
+        assert!(endpoint.data.state_map.is_empty());
+        assert!(endpoint.data.conn_map.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_half_open_deadline_survives_duplicates_and_full_output() {
+        for full_output in [false, true] {
+            let mut endpoint = KcpEndpoint::new();
+            let mut output = endpoint.output_receiver().unwrap();
+            endpoint.run().await;
+            if full_output {
+                while endpoint.output_sender.try_send(KcpPacket::new(0)).is_ok() {}
+            }
+            let mut syn = KcpPacket::new(0);
+            syn.mut_header()
+                .set_conv(1)
+                .set_src_session_id(2)
+                .set_dst_session_id(3)
+                .set_syn(true)
+                .set_version(1);
+            let id = ConnId::from(&syn);
+            endpoint.input_sender().send(syn.clone()).await.unwrap();
+            tokio::task::yield_now().await;
+            assert!(endpoint.data.state_map.contains_key(&id));
+            if !full_output {
+                let response = output.recv().await.unwrap();
+                assert!(KcpConnectionState::is_syn_ack(&response));
+            }
+            for _ in 0..5 {
+                tokio::time::advance(Duration::from_secs(10)).await;
+                endpoint.input_sender().send(syn.clone()).await.unwrap();
+                tokio::task::yield_now().await;
+                assert!(endpoint.data.state_map.contains_key(&id));
+            }
+            tokio::time::advance(Duration::from_secs(11)).await;
+            tokio::task::yield_now().await;
+            assert!(!endpoint.data.state_map.contains_key(&id));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_fin_timeout_is_read_error_and_releases_state() {
+        use crate::stream::KcpStream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut endpoint = KcpEndpoint::new();
+        let mut output = endpoint.output_receiver().unwrap();
+        endpoint.run().await;
+        let mut syn = KcpPacket::new(0);
+        syn.mut_header()
+            .set_conv(1)
+            .set_src_session_id(2)
+            .set_dst_session_id(3)
+            .set_syn(true)
+            .set_version(1);
+        endpoint.input_sender().send(syn.clone()).await.unwrap();
+        assert!(output.recv().await.unwrap().header().is_syn());
+        syn.mut_header().set_syn(false).set_ack(true).set_data(true);
+        endpoint.input_sender().send(syn).await.unwrap();
+        let id = endpoint.accept().await.unwrap();
+        let mut stream = KcpStream::new(&endpoint, id).unwrap();
+        stream.shutdown().await.unwrap();
+        loop {
+            if output.recv().await.unwrap().header().is_fin() {
+                break;
+            }
+        }
+        tokio::time::advance(CONTROL_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            stream.read(&mut [0]).await.unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert!(!endpoint.data.state_map.contains_key(&id));
+        assert!(!endpoint.data.conn_map.contains_key(&id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_closed_record_handles_duplicates_and_prevents_id_reuse() {
+        use crate::stream::KcpStream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, server, _tasks) = prepare_test().await;
+        let id = connect_test_pair(&client, &server).await;
+        let mut a = KcpStream::new(&client, id).unwrap();
+        let mut b = KcpStream::new(&server, id).unwrap();
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+        a.read_to_end(&mut Vec::new()).await.unwrap();
+        b.read_to_end(&mut Vec::new()).await.unwrap();
+        timeout(Duration::from_secs(1), async {
+            while !client.data.state_map.get(&id).unwrap().fin_acked
+                || !server.data.state_map.get(&id).unwrap().fin_acked
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        let until = client
+            .data
+            .state_map
+            .get(&id)
+            .unwrap()
+            .closed_until
+            .unwrap();
+        assert!(!client.data.conn_map.contains_key(&id));
+        let mut late = KcpPacket::new(0);
+        id.fill_packet_header(&mut late);
+        late.mut_header().set_version(1).set_ping(true);
+        client.input_sender().send(late.clone()).await.unwrap();
+        late.mut_header().set_ping(false).set_fin(true);
+        client.input_sender().send(late).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            client.data.state_map.get(&id).unwrap().closed_until,
+            Some(until)
+        );
+        assert!(!server.data.state_map.get(&id).unwrap().reset);
+
+        client.data.cur_conv.store(id.conv, Ordering::Relaxed);
+        let replacement = connect_test_pair(&client, &server).await;
+        assert_ne!(replacement, id);
+        tokio::time::advance(CLOSE_RETENTION).await;
+        tokio::task::yield_now().await;
+        assert!(!client.data.state_map.contains_key(&id));
+        assert!(!server.data.state_map.contains_key(&id));
+        assert!(client.data.state_map.contains_key(&replacement));
     }
 
     #[tokio::test]
@@ -1126,7 +1640,7 @@ mod tests {
         .unwrap();
         let mut ping = KcpPacket::new(0);
         id.fill_packet_header(&mut ping);
-        ping.mut_header().set_ping(true);
+        ping.mut_header().set_ping(true).set_version(1);
         let (output, mut received) = tokio::sync::mpsc::channel(1);
         assert!(KcpEndpoint::try_handle_pingpong(&client.data, &ping, &output).await);
         let pong = received.recv().await.unwrap();
@@ -1148,7 +1662,7 @@ mod tests {
             if reset {
                 let mut packet = KcpPacket::new(0);
                 id.fill_packet_header(&mut packet);
-                packet.mut_header().set_rst(true);
+                packet.mut_header().set_rst(true).set_version(1);
                 server.input_sender().send(packet).await.unwrap();
             } else {
                 drop(server);

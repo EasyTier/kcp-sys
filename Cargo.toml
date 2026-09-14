@@ -29,3 +29,8 @@ bindgen = { version = "0.72.1", default-features = false, features = [
     "runtime",
 ] }
 cc = "1.2.10"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+kcp-sys-legacy = { package = "kcp-sys", git = "https://github.com/EasyTier/kcp-sys.git", rev = "d7427c22d764deb1860a7d37acc446ed5033464c" }
+kcp-sys-baseline = { package = "kcp-sys", git = "https://github.com/EasyTier/kcp-sys.git", rev = "b37ee660fb70bb6d816fb8bbc08b140e55e7218b" }

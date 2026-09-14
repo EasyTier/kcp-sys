@@ -14,6 +14,9 @@ pub enum Error {
     #[error("Connect timeout")]
     ConnectTimeout,
 
+    #[error("Unsupported KCP protocol version: {0}")]
+    InvalidProtocolVersion(u8),
+
     #[error("Shutdown")]
     Shutdown,
 }
