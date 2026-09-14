@@ -932,8 +932,14 @@ impl KcpEndpoint {
                             out_packet.mut_header().set_version(1);
                         }
                         tracing::trace!(?conv, ?out_packet, "sending output packet");
-                        let ret = output_sender.send(out_packet).await;
-                        if let Err(e) = ret {
+                        if out_packet.header().version() == 1 {
+                            // Reliable requests and replies are retained in state.
+                            // A stateless reset has no retry obligation and must
+                            // not block input when the output queue is saturated.
+                            if let Err(e) = output_sender.try_send(out_packet) {
+                                tracing::debug!(?e, "send stateless response failed");
+                            }
+                        } else if let Err(e) = output_sender.send(out_packet).await {
                             tracing::error!(?e, "send output packet failed");
                         }
                     }
@@ -1308,6 +1314,32 @@ mod tests {
         .is_err());
         assert!(endpoint.data.state_map.is_empty());
         assert!(endpoint.data.conn_map.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_unknown_close_does_not_block_input_when_output_is_full() {
+        let mut endpoint = KcpEndpoint::new();
+        endpoint.run().await;
+        while endpoint.output_sender.try_send(KcpPacket::new(0)).is_ok() {}
+        let mut packet = KcpPacket::new(0);
+        packet
+            .mut_header()
+            .set_conv(1)
+            .set_src_session_id(2)
+            .set_dst_session_id(3)
+            .set_version(1)
+            .set_fin(true);
+        endpoint.input_sender().send(packet.clone()).await.unwrap();
+        packet.mut_header().set_conv(2).set_fin(false).set_syn(true);
+        let id = ConnId::from(&packet);
+        endpoint.input_sender().send(packet).await.unwrap();
+        timeout(Duration::from_millis(100), async {
+            while !endpoint.data.state_map.contains_key(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("an unknown FIN must not stall the next handshake");
     }
 
     #[tokio::test(start_paused = true)]
