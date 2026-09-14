@@ -968,6 +968,25 @@ mod tests {
         t.join_all().await;
     }
 
+    async fn connect_test_pair(client: &KcpEndpoint, server: &KcpEndpoint) -> ConnId {
+        let (connected, accepted) = timeout(std::time::Duration::from_secs(5), async {
+            tokio::try_join!(
+                async {
+                    client
+                        .connect(std::time::Duration::from_secs(1), 1, 2, Bytes::new())
+                        .await
+                        .context("client handshake failed")
+                },
+                async { server.accept().await.context("server accept failed") },
+            )
+        })
+        .await
+        .expect("test handshake stalled before data transfer")
+        .expect("test handshake failed");
+        assert_eq!(accepted, connected);
+        connected
+    }
+
     #[tokio::test]
     async fn test_accept_after_burst_exceeds_notification_capacity() {
         let (client, server, _tasks) = prepare_test().await;
@@ -1014,12 +1033,7 @@ mod tests {
         use crate::stream::KcpStream;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, server, _tasks) = prepare_test().await;
-        let (connected, accepted) = tokio::join!(
-            client.connect(std::time::Duration::from_secs(1), 1, 2, Bytes::new()),
-            server.accept(),
-        );
-        let id = connected.unwrap();
-        assert_eq!(accepted.unwrap(), id);
+        let id = connect_test_pair(&client, &server).await;
         let mut client_stream = KcpStream::new(&client, id).unwrap();
         let mut server_stream = KcpStream::new(&server, id).unwrap();
         timeout(std::time::Duration::from_secs(10), async {
@@ -1052,12 +1066,7 @@ mod tests {
         use crate::stream::KcpStream;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, server, _tasks) = prepare_test().await;
-        let (connected, accepted) = tokio::join!(
-            client.connect(std::time::Duration::from_secs(1), 1, 2, Bytes::new()),
-            server.accept(),
-        );
-        let id = connected.unwrap();
-        assert_eq!(accepted.unwrap(), id);
+        let id = connect_test_pair(&client, &server).await;
         let mut client_stream = KcpStream::new(&client, id).unwrap();
         let mut server_stream = KcpStream::new(&server, id).unwrap();
         timeout(std::time::Duration::from_secs(15), async {
@@ -1095,12 +1104,7 @@ mod tests {
     #[tokio::test]
     async fn test_half_closed_connection_answers_ping() {
         let (client, server, _tasks) = prepare_test().await;
-        let (connected, accepted) = tokio::join!(
-            client.connect(std::time::Duration::from_secs(1), 1, 2, Bytes::new()),
-            server.accept(),
-        );
-        let id = connected.unwrap();
-        assert_eq!(accepted.unwrap(), id);
+        let id = connect_test_pair(&client, &server).await;
         let (sender, _receiver) = client.conn_sender_receiver(id).unwrap();
         drop(sender);
         timeout(std::time::Duration::from_secs(1), async {
@@ -1129,12 +1133,7 @@ mod tests {
         use tokio::io::AsyncReadExt;
         for reset in [false, true] {
             let (client, server, _tasks) = prepare_test().await;
-            let (connected, accepted) = tokio::join!(
-                client.connect(std::time::Duration::from_secs(1), 1, 2, Bytes::new()),
-                server.accept(),
-            );
-            let id = connected.unwrap();
-            assert_eq!(accepted.unwrap(), id);
+            let id = connect_test_pair(&client, &server).await;
             let mut stream = KcpStream::new(&server, id).unwrap();
             let reader =
                 tokio::spawn(async move { stream.read(&mut [0; 1]).await.unwrap_err().kind() });
