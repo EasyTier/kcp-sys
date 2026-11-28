@@ -1113,6 +1113,34 @@ impl KcpEndpoint {
         Ok(())
     }
 
+    /// Abort an established stream and notify the peer without waiting for
+    /// buffered application data to drain.
+    pub async fn reset_connection(&self, conn_id: ConnId) {
+        let packet = {
+            let Some(mut state) = self.data.state_map.get_mut(&conn_id) else {
+                return;
+            };
+            if state.reset {
+                return;
+            }
+            state.reset = true;
+            state.control = None;
+            state.replies = 0;
+            state.reply_deadline = None;
+            state.notify.notify_one();
+            if let Some(conn) = self.data.conn_map.get(&conn_id) {
+                conn.close_recv(true);
+            }
+
+            let mut packet = KcpPacket::new(0);
+            conn_id.fill_packet_header(&mut packet);
+            packet.mut_header().set_rst(true).set_version(state.version);
+            packet
+        };
+        self.data.control_notify.notify_one();
+        let _ = self.output_sender.send(packet).await;
+    }
+
     pub fn output_receiver(&mut self) -> Option<KcpPacketReceiver> {
         self.output_receiver.take()
     }
@@ -1706,6 +1734,48 @@ mod tests {
             assert_eq!(error, std::io::ErrorKind::BrokenPipe);
         }
     }
+    #[tokio::test]
+    async fn test_reset_connection_closes_both_endpoints() {
+        use crate::stream::KcpStream;
+        use tokio::io::AsyncReadExt;
+
+        let (client, server, _tasks) = prepare_test().await;
+        let id = connect_test_pair(&client, &server).await;
+        let mut client_stream = KcpStream::new(&client, id).unwrap();
+        let mut server_stream = KcpStream::new(&server, id).unwrap();
+        let client_reader =
+            tokio::spawn(async move { client_stream.read(&mut [0; 1]).await.unwrap_err() });
+
+        client.reset_connection(id).await;
+
+        assert_eq!(
+            timeout(std::time::Duration::from_secs(1), client_reader)
+                .await
+                .unwrap()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            timeout(
+                std::time::Duration::from_secs(1),
+                server_stream.read(&mut [0; 1])
+            )
+            .await
+            .unwrap()
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        timeout(std::time::Duration::from_secs(1), async {
+            while client.data.state_map.contains_key(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn test_accept_after_empty_request_half_close() {
         use crate::stream::KcpStream;
