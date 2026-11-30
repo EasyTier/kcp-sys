@@ -9,7 +9,7 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use tokio::{
     select,
-    sync::Notify,
+    sync::{watch, Notify},
     task::JoinSet,
     time::{timeout, Instant},
 };
@@ -35,6 +35,7 @@ const RECV_OPEN: u8 = 0;
 const RECV_FIN: u8 = 1;
 pub(crate) const RECV_EOF: u8 = 2;
 const RECV_RESET: u8 = 3;
+pub(crate) const RECV_LOCAL_RESET: u8 = 4;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 const CONTROL_RETRY: Duration = Duration::from_millis(200);
@@ -397,6 +398,7 @@ struct KcpConnectionState {
     fin_acked: bool,
     closed_until: Option<Instant>,
     reset: bool,
+    local_reset_done: Option<watch::Receiver<()>>,
 }
 
 impl std::fmt::Debug for KcpConnectionState {
@@ -424,6 +426,7 @@ impl KcpConnectionState {
             fin_acked: false,
             closed_until: None,
             reset: false,
+            local_reset_done: None,
         }
     }
 
@@ -961,6 +964,9 @@ impl KcpEndpoint {
                 }
                 let mut next = next_cleanup;
                 data.state_map.retain(|conn_id, state| {
+                    if let Some(done) = &state.local_reset_done {
+                        return done.has_changed().is_ok();
+                    }
                     let closed = state.is_closed()
                         && data
                             .conn_map
@@ -1062,6 +1068,7 @@ impl KcpEndpoint {
 
         let data = self.data.clone();
         let close_notifier = conn.send_close_notifier();
+        let recv_state = conn.recv_state.clone();
 
         data.conn_map.insert(conn_id, conn);
 
@@ -1077,13 +1084,16 @@ impl KcpEndpoint {
                 return;
             };
 
-            if state.version == 1 && (state.reset || state.closed_until.is_some()) {
+            if recv_state.load(Ordering::Acquire) == RECV_LOCAL_RESET
+                || state.reset
+                || state.closed_until.is_some()
+            {
                 return;
             }
 
             let close_ret = state.fsm.close(&mut out_packet);
             let cur_state = state.fsm;
-            if state.version == 1 && !state.reset && state.closed_until.is_none() {
+            if state.version == 1 {
                 conn_id.fill_packet_header(&mut out_packet);
                 out_packet.mut_header().set_version(1);
                 state.control = Some(PendingControl::new(out_packet, CONTROL_TIMEOUT));
@@ -1113,6 +1123,50 @@ impl KcpEndpoint {
         Ok(())
     }
 
+    /// Abort an established stream and notify the peer without waiting for
+    /// buffered application data to drain.
+    pub async fn reset_connection(&self, conn_id: ConnId) {
+        let (packet, mut done) = {
+            let Some(mut state) = self.data.state_map.get_mut(&conn_id) else {
+                return;
+            };
+            if let Some(mut done) = state.local_reset_done.clone() {
+                drop(state);
+                let _ = done.changed().await;
+                return;
+            }
+            if state.reset || state.closed_until.is_some() {
+                return;
+            }
+            state.reset = true;
+            state.control = None;
+            state.replies = 0;
+            state.reply_deadline = None;
+            state.notify.notify_one();
+            let conn = self.data.conn_map.remove(&conn_id);
+            if let Some((_, conn)) = &conn {
+                conn.recv_state.store(RECV_LOCAL_RESET, Ordering::Release);
+            }
+            let (finished, done) = watch::channel(());
+            state.local_reset_done = Some(done.clone());
+            let data = self.data.clone();
+            tokio::spawn(async move {
+                if let Some((_, mut conn)) = conn {
+                    conn.tasks.shutdown().await;
+                }
+                drop(finished);
+                data.control_notify.notify_one();
+            });
+
+            let mut packet = KcpPacket::new(0);
+            conn_id.fill_packet_header(&mut packet);
+            packet.mut_header().set_rst(true).set_version(state.version);
+            (packet, done)
+        };
+        let _ = self.output_sender.send(packet).await;
+        let _ = done.changed().await;
+    }
+
     pub fn output_receiver(&mut self) -> Option<KcpPacketReceiver> {
         self.output_receiver.take()
     }
@@ -1125,6 +1179,8 @@ impl KcpEndpoint {
         &self.input_sender
     }
 
+    /// Takes the raw data channels. Bytes already queued in the receiver
+    /// remain available to its owner after the connection is reset.
     pub fn conn_sender_receiver(
         &self,
         conn_id: ConnId,
@@ -1445,6 +1501,7 @@ mod tests {
             .closed_until
             .unwrap();
         assert!(!client.data.conn_map.contains_key(&id));
+        client.reset_connection(id).await;
         let mut late = KcpPacket::new(0);
         id.fill_packet_header(&mut late);
         late.mut_header().set_version(1).set_ping(true);
@@ -1706,6 +1763,58 @@ mod tests {
             assert_eq!(error, std::io::ErrorKind::BrokenPipe);
         }
     }
+    #[tokio::test]
+    async fn test_reset_connection_closes_both_endpoints() {
+        use crate::stream::KcpStream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, server, _tasks) = prepare_test().await;
+        let id = connect_test_pair(&client, &server).await;
+        let mut client_stream = KcpStream::new(&client, id).unwrap();
+        let mut server_stream = KcpStream::new(&server, id).unwrap();
+        server_stream.write_all(b"ab").await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), client_stream.read_u8())
+                .await
+                .unwrap()
+                .unwrap(),
+            b'a'
+        );
+
+        client.reset_connection(id).await;
+
+        assert_eq!(
+            client_stream.write(b"x").await.unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(1), client_stream.read_u8())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            timeout(
+                std::time::Duration::from_secs(1),
+                server_stream.read(&mut [0; 1])
+            )
+            .await
+            .unwrap()
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        timeout(std::time::Duration::from_secs(1), async {
+            while client.data.state_map.contains_key(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn test_accept_after_empty_request_half_close() {
         use crate::stream::KcpStream;
