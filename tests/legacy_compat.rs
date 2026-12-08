@@ -61,47 +61,6 @@ async fn legacy_endpoint_ignores_mode_offer_and_suppresses_duplicate_syn_reset()
     }
 }
 
-#[tokio::test]
-async fn resetting_a_legacy_connection_closes_local_io_without_a_peer_reply() {
-    let mut endpoint = kcp_sys::endpoint::KcpEndpoint::new();
-    let mut output = endpoint.output_receiver().unwrap();
-    let input = endpoint.input_sender();
-    endpoint.run().await;
-
-    input.send(control_packet(SYN, 0).into()).await.unwrap();
-    let syn_ack = output.recv().await.unwrap();
-    assert!(syn_ack.header().is_syn() && syn_ack.header().is_ack());
-    let mut ack = syn_ack;
-    ack.mut_header().set_syn(false).set_data(true);
-    input.send(ack).await.unwrap();
-    let id = endpoint.accept().await.unwrap();
-    let (sender, mut receiver) = endpoint.conn_sender_receiver(id).unwrap();
-
-    let reset = || async {
-        endpoint.reset_connection(id).await;
-        assert!(sender.is_closed());
-    };
-    tokio::join!(reset(), reset());
-    assert_eq!(
-        receiver.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
-    );
-    timeout(Duration::from_secs(1), async {
-        loop {
-            let packet = output.recv().await.unwrap();
-            if packet.header().is_rst() {
-                assert_eq!(packet.header().version(), 0);
-                break;
-            }
-        }
-        while endpoint.conn_data(&id).is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FromEndpoint {
     Current,

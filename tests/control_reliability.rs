@@ -1,7 +1,7 @@
 use std::{
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -98,6 +98,150 @@ fn drop_packets(
 
 fn is_final_ack(packet: &KcpPacket) -> bool {
     packet.header().is_ack() && packet.header().is_data() && packet.payload().is_empty()
+}
+
+#[tokio::test]
+async fn dropping_the_reader_after_fin_resets_the_peer_writer() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let handshake = Arc::new(Mutex::new(Vec::new()));
+    let capture = handshake.clone();
+    let mut drop_reset = drop_packets(dropped.clone(), 1, |packet| packet.header().is_rst());
+    let network = Network::new(
+        move |packet| {
+            if packet.header().is_syn() || is_final_ack(&packet) {
+                capture.lock().unwrap().push(packet.clone());
+            }
+            drop_reset(packet)
+        },
+        |packet| vec![packet],
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        let (mut client, mut server) = network.streams().await;
+        let id = client.conn_id();
+        client.shutdown().await.unwrap();
+        assert_eq!(server.read(&mut [0; 1]).await.unwrap(), 0);
+        drop(client);
+
+        // The retained reset answers later data if the first RST is lost.
+        let chunk = [0x5a; 8192];
+        let error = loop {
+            if let Err(error) = server.write_all(&chunk).await {
+                break error;
+            }
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert!(KcpStream::new(&network.client, id).is_none());
+        assert!(KcpStream::new(&network.server, id).is_none());
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let delayed = std::mem::take(&mut *handshake.lock().unwrap());
+        assert!(delayed.iter().any(|packet| packet.header().is_syn()));
+        assert!(delayed.iter().any(is_final_ack));
+        for packet in delayed {
+            network.server.input_sender().send(packet).await.unwrap();
+        }
+        assert!(
+            timeout(Duration::from_millis(100), network.server.accept())
+                .await
+                .is_err(),
+            "delayed handshake reopened the reset connection"
+        );
+    })
+    .await
+    .expect("peer writer remained open after the application dropped its reader");
+}
+
+#[tokio::test]
+async fn dropping_the_reader_resets_the_peer_after_delivering_the_request() {
+    let release_request = Arc::new(AtomicBool::new(false));
+    let release = release_request.clone();
+    let network = Network::new(
+        move |packet| {
+            if packet.header().is_data()
+                && !packet.payload().is_empty()
+                && !release.load(Ordering::Relaxed)
+            {
+                return Vec::new();
+            }
+            vec![packet]
+        },
+        |packet| vec![packet],
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        let (mut client, mut server) = network.streams().await;
+        let request = b"request delayed on the wire";
+        client.write_all(request).await.unwrap();
+        client.shutdown().await.unwrap();
+        drop(client);
+        server.write_all(b"early response").await.unwrap();
+
+        // Let the response reach the discarded reader before delivering the request.
+        let mut received = Vec::new();
+        assert!(timeout(
+            Duration::from_millis(150),
+            server.read_to_end(&mut received)
+        )
+        .await
+        .is_err());
+        release_request.store(true, Ordering::Relaxed);
+
+        // The reset waits for the request and its FIN, then stops the writer.
+        let chunk = [0x5a; 8192];
+        let error = loop {
+            if let Err(error) = server.write_all(&chunk).await {
+                break error;
+            }
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+
+        // A reader that lags behind the reset still gets the request and EOF.
+        server.read_to_end(&mut received).await.unwrap();
+        assert_eq!(&received, request);
+    })
+    .await
+    .expect("peer writer remained open after the request was delivered");
+}
+
+#[tokio::test]
+async fn reset_after_fin_keeps_the_unread_request() {
+    let network = Network::new(|packet| vec![packet], |packet| vec![packet]).await;
+    timeout(Duration::from_secs(5), async {
+        let (mut client, server) = network.streams().await;
+        let (mut server_reader, mut server_writer) = tokio::io::split(server);
+        let writer = tokio::spawn(async move {
+            let chunk = [0x5a; 8192];
+            loop {
+                if let Err(error) = server_writer.write_all(&chunk).await {
+                    break error;
+                }
+            }
+        });
+
+        let request: Vec<u8> = (0..2 << 20).map(|i: u32| (i % 251) as u8).collect();
+        for chunk in request.chunks(16 << 10) {
+            client.write_all(chunk).await.unwrap();
+        }
+        client.shutdown().await.unwrap();
+        drop(client);
+
+        // Read enough for the client to send FIN, then leave more than the
+        // receive channel holds queued in KCP until the reset stops the writer.
+        let mut received = vec![0; 3 << 19];
+        server_reader.read_exact(&mut received).await.unwrap();
+        assert_eq!(writer.await.unwrap().kind(), std::io::ErrorKind::BrokenPipe);
+        server_reader.read_to_end(&mut received).await.unwrap();
+        assert!(
+            received == request,
+            "request truncated after reset: {} of {} bytes",
+            received.len(),
+            request.len()
+        );
+    })
+    .await
+    .expect("reset did not stop the writer after the request was sent");
 }
 
 #[tokio::test]

@@ -11,7 +11,7 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::endpoint::{ConnId, KcpEndpoint, KcpStreamReceiver, RECV_EOF, RECV_LOCAL_RESET};
+use crate::endpoint::{ConnId, KcpEndpoint, KcpStreamReceiver, RECV_EOF};
 
 pub struct KcpStream {
     sender: tokio_util::sync::PollSender<BytesMut>,
@@ -64,9 +64,6 @@ impl AsyncRead for KcpStream {
     ) -> Poll<std::io::Result<()>> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
-        }
-        if self.recv_state.load(Ordering::Acquire) == RECV_LOCAL_RESET {
-            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
         }
         let mut partial_recved = false;
         if let Some(partial_recv_buf) = &mut self.partial_recv_buf {
@@ -130,9 +127,6 @@ impl AsyncWrite for KcpStream {
         cx: &mut Context,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        if self.recv_state.load(Ordering::Acquire) == RECV_LOCAL_RESET {
-            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
-        }
         let mut ret = ready!(self.sender.poll_reserve(cx));
         if ret.is_ok() {
             ret = self.sender.send_item(BytesMut::from(buf));
