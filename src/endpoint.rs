@@ -9,7 +9,7 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use tokio::{
     select,
-    sync::Notify,
+    sync::{mpsc::WeakSender, Notify},
     task::{AbortHandle, JoinSet},
     time::{timeout, Instant},
 };
@@ -39,6 +39,9 @@ const RECV_RESET: u8 = 3;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 const CONTROL_RETRY: Duration = Duration::from_millis(200);
 const CLOSE_RETENTION: Duration = Duration::from_secs(65);
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
+// Give the peer's periodic liveness check time to run after it stops hearing us.
+const ABANDONED_CLOSE_RETENTION: Duration = CLOSE_RETENTION.saturating_add(CLEANUP_INTERVAL);
 const REPLY_SYN_ACK: u8 = 1;
 const REPLY_ACK: u8 = 2;
 const REPLY_FIN_ACK: u8 = 4;
@@ -107,6 +110,11 @@ struct KcpConnectionInner {
     recv_discarded: AtomicBool,
 }
 
+pub(crate) struct KcpRecvState {
+    pub(crate) status: AtomicU8,
+    pub(crate) stream_dropped: AtomicBool,
+}
+
 struct KcpConnection {
     conn_id: ConnId,
     kcp: Arc<Mutex<Box<Kcp>>>,
@@ -115,12 +123,14 @@ struct KcpConnection {
 
     send_sender: Option<Sender<BytesMut>>,
     send_receiver: Option<Receiver<BytesMut>>,
+    send_channel: WeakSender<BytesMut>,
 
     recv_sender: Option<Sender<BytesMut>>,
     recv_receiver: Option<Receiver<BytesMut>>,
+    recv_channel: WeakSender<BytesMut>,
 
     send_close_notifier: Arc<Notify>,
-    recv_state: Arc<AtomicU8>,
+    recv_state: Arc<KcpRecvState>,
 
     tasks: JoinSet<()>,
     // The updater and sender tasks; the receive task is not included.
@@ -149,14 +159,19 @@ impl KcpConnection {
                 recv_discarded: AtomicBool::new(false),
             }),
 
+            send_channel: send_sender.downgrade(),
             send_sender: Some(send_sender),
             send_receiver: Some(send_receiver),
 
+            recv_channel: recv_sender.downgrade(),
             recv_sender: Some(recv_sender),
             recv_receiver: Some(recv_receiver),
 
             send_close_notifier: Arc::new(Notify::new()),
-            recv_state: Arc::new(AtomicU8::new(RECV_OPEN)),
+            recv_state: Arc::new(KcpRecvState {
+                status: AtomicU8::new(RECV_OPEN),
+                stream_dropped: AtomicBool::new(false),
+            }),
 
             tasks: JoinSet::new(),
             send_side: Vec::new(),
@@ -209,7 +224,7 @@ impl KcpConnection {
                     inner.send_notifier.notify_one();
                 }
 
-                if recv_state.load(Ordering::Acquire) != RECV_OPEN {
+                if recv_state.status.load(Ordering::Acquire) != RECV_OPEN {
                     inner.recv_notifier.notify_one();
                 }
             }
@@ -274,13 +289,13 @@ impl KcpConnection {
                 loop {
                     // Observe FIN before inspecting the queue: a FIN arriving
                     // after an empty peek must not make that stale peek EOF.
-                    let state = recv_state.load(Ordering::Acquire);
+                    let state = recv_state.status.load(Ordering::Acquire);
                     let peeksize = kcp.lock().peeksize();
                     if peeksize <= 0 {
                         // FIN is sent only after KCP acknowledges all bytes. Drain
                         // those bytes before publishing EOF to the stream.
                         if state != RECV_OPEN {
-                            let _ = recv_state.compare_exchange(
+                            let _ = recv_state.status.compare_exchange(
                                 RECV_FIN,
                                 RECV_EOF,
                                 Ordering::AcqRel,
@@ -341,9 +356,9 @@ impl KcpConnection {
 
     fn close_recv(&self, reset: bool) {
         if reset {
-            self.recv_state.store(RECV_RESET, Ordering::Release);
+            self.recv_state.status.store(RECV_RESET, Ordering::Release);
         } else {
-            let _ = self.recv_state.compare_exchange(
+            let _ = self.recv_state.status.compare_exchange(
                 RECV_OPEN,
                 RECV_FIN,
                 Ordering::AcqRel,
@@ -359,6 +374,21 @@ impl KcpConnection {
 
     fn recv_discarded(&self) -> bool {
         self.inner.recv_discarded.load(Ordering::Acquire)
+    }
+
+    fn write_closed(&self) -> bool {
+        // The sender task may still be waiting for window space before it can
+        // observe the closed channel and drain queued writes.
+        self.send_channel.strong_count() == 0
+    }
+
+    fn read_abandoned(&self) -> bool {
+        self.recv_state.stream_dropped.load(Ordering::Acquire)
+            || self.recv_discarded()
+            || self
+                .recv_channel
+                .upgrade()
+                .is_some_and(|sender| sender.is_closed())
     }
 
     /// Whether the application has taken the receive channel.
@@ -429,6 +459,7 @@ struct KcpConnectionState {
     conn_data: Bytes,
     last_pong: std::time::Instant,
     pending_accept: bool,
+    claim_deadline: Option<Instant>,
     version: u8,
     control: Option<PendingControl>,
     replies: u8,
@@ -436,6 +467,7 @@ struct KcpConnectionState {
     next_reply: Instant,
     fin_sent: bool,
     fin_acked: bool,
+    abandoned_close_deadline: Option<Instant>,
     closed_until: Option<Instant>,
     reset: bool,
 }
@@ -456,6 +488,7 @@ impl KcpConnectionState {
             conn_data: Bytes::new(),
             last_pong: std::time::Instant::now(),
             pending_accept: false,
+            claim_deadline: None,
             version: 0,
             control: None,
             replies: 0,
@@ -463,6 +496,7 @@ impl KcpConnectionState {
             next_reply: Instant::now(),
             fin_sent: false,
             fin_acked: false,
+            abandoned_close_deadline: None,
             closed_until: None,
             reset: false,
         }
@@ -614,6 +648,13 @@ impl KcpConnectionState {
         self.pending_accept = false;
         self.control = None;
         self.closed_until = Some(Instant::now() + CLOSE_RETENTION);
+    }
+
+    fn retain_abandoned_close(&mut self, now: Instant) {
+        self.fsm = KcpConnectionFSM::Closed;
+        self.control = None;
+        self.reset = false;
+        self.closed_until = Some(now + ABANDONED_CLOSE_RETENTION);
     }
 
     fn set_data(&mut self, data: Bytes) {
@@ -831,11 +872,13 @@ impl KcpEndpoint {
 
         if hdr.is_ping() && !hdr.is_pong() {
             let conn_id = ConnId::from(packet);
-            let need_send_pong = data
-                .state_map
-                .get_mut(&conn_id)
-                .map(|x| !x.is_closed())
-                .unwrap_or(false);
+            let need_send_pong = match data.state_map.get(&conn_id) {
+                // Cleanup may have closed the connection after the initial
+                // input check. Retained reliable closes stay silent on ping.
+                Some(state) if hdr.version() == 1 && state.is_closed() => return true,
+                Some(state) => !state.is_closed(),
+                None => false,
+            };
 
             let mut out_packet = packet.clone();
             if need_send_pong {
@@ -1053,7 +1096,7 @@ impl KcpEndpoint {
                 let now = Instant::now();
                 let cleanup = now >= next_cleanup;
                 if cleanup {
-                    next_cleanup = now + Duration::from_secs(10);
+                    next_cleanup = now + CLEANUP_INTERVAL;
                 }
                 let mut next = next_cleanup;
                 data.state_map.retain(|conn_id, state| {
@@ -1075,20 +1118,58 @@ impl KcpEndpoint {
                             return now < until;
                         }
                     }
-                    // Reset a peer writing to a discarded reader only after local
-                    // data and, in reliable mode, its FIN have been acknowledged.
+                    let claim_expired = state.claim_deadline.is_some_and(|deadline| {
+                        if now < deadline {
+                            next = next.min(deadline);
+                        }
+                        now >= deadline
+                    });
+                    // A never-claimed stream has no local writes. Otherwise,
+                    // reset only after local data and, in reliable mode, FIN
+                    // have been acknowledged.
+                    let can_reset_discarded = matches!(state.fsm, KcpConnectionFSM::LocalClosed)
+                        && (state.version != 1 || state.fin_acked);
                     if !state.reset
-                        && matches!(state.fsm, KcpConnectionFSM::LocalClosed)
-                        && (state.version != 1 || state.fin_acked)
+                        && (claim_expired || can_reset_discarded)
                         && data
                             .conn_map
-                            .remove_if(conn_id, |_, conn| conn.recv_discarded())
+                            .remove_if(conn_id, |_, conn| {
+                                let unclaimed = claim_expired && !conn.recv_claimed();
+                                #[cfg(test)]
+                                if unclaimed {
+                                    data.run_reset_hook();
+                                }
+                                unclaimed || (can_reset_discarded && conn.recv_discarded())
+                            })
                             .is_some()
                     {
                         state.retain_reset();
                         conn_id.try_send_reset(state.version, &output_sender);
                         return true;
                     }
+
+                    if state.version == 1 && !state.reset && state.closed_until.is_none() {
+                        if state.abandoned_close_deadline.is_none()
+                            && data
+                                .conn_map
+                                .get(conn_id)
+                                .is_some_and(|conn| conn.write_closed() && conn.read_abandoned())
+                        {
+                            state.abandoned_close_deadline = Some(now + CONTROL_TIMEOUT);
+                        }
+                        if let Some(deadline) = state.abandoned_close_deadline {
+                            if now >= deadline {
+                                // Keep a closed record so late traffic does not
+                                // elicit a reset while the peer may still be reading.
+                                data.conn_map.remove(conn_id);
+                                state.retain_abandoned_close(now);
+                                return true;
+                            } else {
+                                next = next.min(deadline);
+                            }
+                        }
+                    }
+
                     let closed = state.is_closed()
                         && data
                             .conn_map
@@ -1122,6 +1203,12 @@ impl KcpEndpoint {
                             if state.reset || !closed {
                                 conn.close_recv(true);
                             }
+                        }
+                        // A liveness or control timeout can end an abandoned
+                        // close first. Keep the same protection from late packets.
+                        if state.reset && state.abandoned_close_deadline.is_some() {
+                            state.retain_abandoned_close(now);
+                            return true;
                         }
                     }
                     !remove
@@ -1284,11 +1371,14 @@ impl KcpEndpoint {
         &self,
         conn_id: ConnId,
     ) -> Option<(KcpStreamSender, KcpStreamReceiver)> {
+        // Serialize the claim with expiry in state -> connection lock order.
+        let mut state = self.data.state_map.get_mut(&conn_id)?;
         let mut conn = self.data.conn_map.get_mut(&conn_id)?;
+        state.claim_deadline = None;
         Some((conn.send_sender(), conn.recv_receiver()))
     }
 
-    pub(crate) fn conn_recv_state(&self, conn_id: ConnId) -> Option<Arc<AtomicU8>> {
+    pub(crate) fn conn_recv_state(&self, conn_id: ConnId) -> Option<Arc<KcpRecvState>> {
         Some(self.data.conn_map.get(&conn_id)?.recv_state.clone())
     }
 
@@ -1405,6 +1495,10 @@ impl KcpEndpoint {
                 KcpConnectionFSM::Established | KcpConnectionFSM::PeerClosed
             ) {
                 self.add_conn(conn_id, state.is_peer_closed(), state.version)?;
+                if state.version == 1 {
+                    state.claim_deadline = Some(Instant::now() + CONTROL_TIMEOUT);
+                    self.data.control_notify.notify_one();
+                }
                 return Ok(conn_id);
             }
         }
@@ -1679,6 +1773,255 @@ mod tests {
         })
         .await
         .expect("reset connection was not reclaimed");
+    }
+
+    #[tokio::test]
+    async fn test_abandoned_close_reclaims_connection_under_backpressure() {
+        assert_abandoned_close_reclaimed(PeerResponse::Data).await;
+    }
+
+    #[tokio::test]
+    async fn test_abandoned_close_reclaims_connection_without_a_response() {
+        assert_abandoned_close_reclaimed(PeerResponse::None).await;
+    }
+
+    #[tokio::test]
+    async fn test_abandoned_close_reclaims_connection_after_peer_fin() {
+        assert_abandoned_close_reclaimed(PeerResponse::Fin).await;
+    }
+
+    enum PeerResponse {
+        None,
+        Data,
+        Fin,
+    }
+
+    async fn assert_abandoned_close_reclaimed(peer_response: PeerResponse) {
+        use crate::stream::KcpStream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, server, _tasks) = prepare_test().await;
+        let id = connect_test_pair(&client, &server).await;
+        let mut stream = KcpStream::new(&client, id).unwrap();
+        let (response, request) = server.conn_sender_receiver(id).unwrap();
+
+        // Fill the peer's application queue and KCP window without reading.
+        timeout(Duration::from_secs(5), async {
+            for _ in 0..128 {
+                stream.write_all(&[0x5a; 16 * 1024]).await.unwrap();
+            }
+            while request.len() < request.max_capacity() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("request did not fill the peer's receive queue");
+        let response = if matches!(peer_response, PeerResponse::Fin) {
+            drop(response);
+            assert_eq!(
+                timeout(Duration::from_secs(1), stream.read(&mut [0]))
+                    .await
+                    .expect("peer did not send FIN")
+                    .unwrap(),
+                0
+            );
+            timeout(Duration::from_secs(1), async {
+                while !server.data.state_map.get(&id).unwrap().fin_acked {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("peer did not receive FIN_ACK");
+            None
+        } else {
+            Some(response)
+        };
+        stream.shutdown().await.unwrap();
+        drop(stream);
+        if matches!(peer_response, PeerResponse::Data) {
+            response
+                .unwrap()
+                .send(BytesMut::from("early response"))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(1), async {
+                while !client.data.conn_map.get(&id).unwrap().recv_discarded() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("response did not reach the dropped reader");
+        }
+
+        tokio::time::pause();
+        // The cleanup scan can notice the two closed channels even without
+        // a failed delivery on the receive side.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(CONTROL_TIMEOUT - Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+        assert!(client.data.conn_map.get(&id).unwrap().kcp.lock().waitsnd() > 0);
+        assert!(!client.data.state_map.get(&id).unwrap().fin_sent);
+        assert!(!server.data.state_map.get(&id).unwrap().reset);
+
+        // The deadline starts when cleanup first observes both closed sides.
+        tokio::time::advance(Duration::from_secs(12)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!client.data.conn_map.contains_key(&id));
+
+        // Later peer traffic must not turn local cleanup into a wire reset.
+        let mut ping = KcpPacket::new(0);
+        id.fill_packet_header(&mut ping);
+        ping.mut_header().set_ping(true).set_version(1);
+        client.input_sender().send(ping).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!server.data.state_map.get(&id).unwrap().reset);
+
+        tokio::time::advance(ABANDONED_CLOSE_RETENTION).await;
+        wait_reclaimed(&client, id).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_abandoned_close_reclaims_idle_connection_after_fin_ack() {
+        use crate::stream::KcpStream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, server, _tasks) = prepare_test().await;
+        let id = connect_test_pair(&client, &server).await;
+        let mut stream = KcpStream::new(&client, id).unwrap();
+        let mut peer = KcpStream::new(&server, id).unwrap();
+        stream.shutdown().await.unwrap();
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        timeout(Duration::from_secs(1), async {
+            while !client.data.state_map.get(&id).unwrap().fin_acked {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("client did not receive FIN_ACK");
+        drop(stream);
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(CONTROL_TIMEOUT).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!client.data.conn_map.contains_key(&id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_abandoned_close_keeps_silent_record_after_pong_timeout() {
+        use crate::stream::KcpStream;
+
+        let (client, server, mut tasks) = prepare_test().await;
+        let id = connect_test_pair(&client, &server).await;
+        let stream = KcpStream::new(&client, id).unwrap();
+        let _peer = KcpStream::new(&server, id).unwrap();
+        tasks.shutdown().await;
+        drop(stream);
+
+        client.data.state_map.get_mut(&id).unwrap().last_pong =
+            std::time::Instant::now() - CONTROL_TIMEOUT - Duration::from_secs(1);
+        tokio::time::advance(CLEANUP_INTERVAL).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!client.data.conn_map.contains_key(&id));
+
+        tokio::time::advance(CLOSE_RETENTION).await;
+        let state = client.data.state_map.get(&id).unwrap();
+        assert!(state.is_closed());
+        assert!(!state.reset);
+        drop(state);
+
+        // Model the second state lookup for a ping that passed the input
+        // check before the connection closed.
+        let mut ping = KcpPacket::new(0);
+        id.fill_packet_header(&mut ping);
+        ping.mut_header().set_ping(true).set_version(1);
+        let (output, mut received) = tokio::sync::mpsc::channel(1);
+        assert!(KcpEndpoint::try_handle_pingpong(&client.data, &ping, &output).await);
+        assert!(received.try_recv().is_err());
+
+        tokio::time::advance(CLEANUP_INTERVAL).await;
+        wait_reclaimed(&client, id).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_accepted_connection_expires_when_never_claimed() {
+        use crate::stream::KcpStream;
+        use tokio::io::AsyncWriteExt;
+
+        let (client, server, _tasks) = prepare_test().await;
+        let id = connect_test_pair(&client, &server).await;
+        let mut request = KcpStream::new(&client, id).unwrap();
+        request.write_all(b"unclaimed request").await.unwrap();
+        *server.data.reset_hook.lock() = Some(Box::new(move |data| {
+            // A claim cannot take the channels while expiry removes them.
+            assert!(data.conn_map.try_get_mut(&id).is_locked());
+        }));
+
+        tokio::time::advance(CONTROL_TIMEOUT - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(server.data.conn_map.contains_key(&id));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        timeout(Duration::from_secs(1), async {
+            while server.data.conn_map.contains_key(&id) || client.data.conn_map.contains_key(&id) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("unclaimed connection did not release both endpoints");
+
+        assert!(server.data.reset_hook.lock().is_none());
+        assert!(KcpStream::new(&server, id).is_none());
+        assert_eq!(
+            request.write_all(b"late request").await.unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        tokio::time::advance(CLOSE_RETENTION).await;
+        wait_reclaimed(&server, id).await;
+    }
+
+    #[tokio::test]
+    async fn test_claim_before_expiry_keeps_stream_and_delivers_data() {
+        use crate::stream::KcpStream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, server, _tasks) = prepare_test().await;
+        let id = connect_test_pair(&client, &server).await;
+        let accepted_at = Instant::now();
+        let mut writer = KcpStream::new(&client, id).unwrap();
+        let request = vec![0x5a; 200 * 1024];
+        timeout(Duration::from_secs(5), async {
+            for chunk in request.chunks(1024) {
+                writer.write_all(chunk).await.unwrap();
+            }
+            writer.shutdown().await.unwrap();
+            while !server.data.state_map.get(&id).unwrap().is_peer_closed() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("request and FIN did not reach the unclaimed stream");
+
+        tokio::time::pause();
+        tokio::time::advance(CONTROL_TIMEOUT - accepted_at.elapsed() - Duration::from_secs(1))
+            .await;
+        let mut reader = KcpStream::new(&server, id).unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+
+        timeout(Duration::from_secs(5), async {
+            let mut received = Vec::new();
+            reader.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, request);
+            reader.write_all(b"response after claim").await.unwrap();
+            reader.shutdown().await.unwrap();
+            let mut response = Vec::new();
+            writer.read_to_end(&mut response).await.unwrap();
+            assert_eq!(response, b"response after claim");
+        })
+        .await
+        .expect("claimed stream did not deliver the complete request and response");
     }
 
     /// A current endpoint connected to a legacy one, which negotiates v0
