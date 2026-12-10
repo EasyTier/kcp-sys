@@ -1,9 +1,6 @@
 use std::{
     pin::Pin,
-    sync::{
-        atomic::{AtomicU8, Ordering},
-        Arc,
-    },
+    sync::{atomic::Ordering, Arc},
     task::ready,
     task::{Context, Poll},
 };
@@ -11,12 +8,12 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::endpoint::{ConnId, KcpEndpoint, KcpStreamReceiver, RECV_EOF};
+use crate::endpoint::{ConnId, KcpEndpoint, KcpRecvState, KcpStreamReceiver, RECV_EOF};
 
 pub struct KcpStream {
     sender: tokio_util::sync::PollSender<BytesMut>,
     receiver: KcpStreamReceiver,
-    recv_state: Arc<AtomicU8>,
+    recv_state: Arc<KcpRecvState>,
     conn_id: ConnId,
     conn_data: Bytes,
 
@@ -53,6 +50,15 @@ impl KcpStream {
 
     pub fn conn_id(&self) -> ConnId {
         self.conn_id
+    }
+}
+
+impl Drop for KcpStream {
+    fn drop(&mut self) {
+        // The receive task may already have dropped its sender after peer FIN.
+        self.recv_state
+            .stream_dropped
+            .store(true, Ordering::Release);
     }
 }
 
@@ -100,7 +106,8 @@ impl AsyncRead for KcpStream {
                     }
                 }
                 Poll::Ready(None) => {
-                    if partial_recved || self.recv_state.load(Ordering::Acquire) == RECV_EOF {
+                    if partial_recved || self.recv_state.status.load(Ordering::Acquire) == RECV_EOF
+                    {
                         return Poll::Ready(Ok(()));
                     } else {
                         return Poll::Ready(Err(std::io::Error::new(
