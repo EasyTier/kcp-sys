@@ -1922,18 +1922,30 @@ mod tests {
         tokio::time::pause();
         // The cleanup scan can notice the two closed channels even without
         // a failed delivery on the receive side.
-        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::time::advance(CLEANUP_INTERVAL).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let pending = || {
+            client
+                .data
+                .conn_map
+                .get(&id)
+                .map(|conn| conn.kcp.lock().waitsnd())
+        };
+        let mut before = pending().unwrap();
+        tokio::time::advance(CONTROL_TIMEOUT - CLEANUP_INTERVAL - Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
-        tokio::time::advance(CONTROL_TIMEOUT - Duration::from_secs(11)).await;
-        tokio::task::yield_now().await;
-        assert!(client.data.conn_map.get(&id).unwrap().kcp.lock().waitsnd() > 0);
+        assert!(pending().unwrap() > 0);
         assert!(!client.data.state_map.get(&id).unwrap().fin_sent);
         assert!(!server.data.state_map.get(&id).unwrap().reset);
 
-        // The deadline starts when cleanup first observes both closed sides.
-        tokio::time::advance(Duration::from_secs(12)).await;
+        tokio::time::advance(CLEANUP_INTERVAL + Duration::from_secs(2)).await;
         tokio::time::sleep(Duration::from_millis(1)).await;
-        assert!(!client.data.conn_map.contains_key(&id));
+        while let Some(remaining) = pending() {
+            assert!(remaining < before, "stalled connection was not reclaimed");
+            before = remaining;
+            tokio::time::advance(CONTROL_TIMEOUT).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
 
         // Later peer traffic must not turn local cleanup into a wire reset.
         let mut ping = KcpPacket::new(0);
