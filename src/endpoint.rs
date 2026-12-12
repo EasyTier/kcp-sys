@@ -131,6 +131,7 @@ struct KcpConnection {
 
     send_close_notifier: Arc<Notify>,
     recv_state: Arc<KcpRecvState>,
+    abandoned_close_deadline: Option<Instant>,
 
     tasks: JoinSet<()>,
     // The updater and sender tasks; the receive task is not included.
@@ -172,6 +173,7 @@ impl KcpConnection {
                 status: AtomicU8::new(RECV_OPEN),
                 stream_dropped: AtomicBool::new(false),
             }),
+            abandoned_close_deadline: None,
 
             tasks: JoinSet::new(),
             send_side: Vec::new(),
@@ -334,7 +336,14 @@ impl KcpConnection {
     }
 
     fn handle_input(&mut self, packet: &KcpPacket) -> Result<(), Error> {
-        self.kcp.lock().handle_input(packet.payload())?;
+        {
+            let mut kcp = self.kcp.lock();
+            let pending = self.abandoned_close_deadline.map(|_| kcp.waitsnd());
+            kcp.handle_input(packet.payload())?;
+            if pending.is_some_and(|before| kcp.waitsnd() < before) {
+                self.abandoned_close_deadline = Some(Instant::now() + CONTROL_TIMEOUT);
+            }
+        }
         self.inner
             .has_new_input
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -389,6 +398,20 @@ impl KcpConnection {
                 .recv_channel
                 .upgrade()
                 .is_some_and(|sender| sender.is_closed())
+    }
+
+    fn abandoned_close_expired(&mut self, now: Instant, next: &mut Instant) -> bool {
+        if self.abandoned_close_deadline.is_none() && self.write_closed() && self.read_abandoned() {
+            self.abandoned_close_deadline = Some(now + CONTROL_TIMEOUT);
+        }
+        let Some(deadline) = self.abandoned_close_deadline else {
+            return false;
+        };
+        if now >= deadline {
+            return true;
+        }
+        *next = (*next).min(deadline);
+        false
     }
 
     /// Whether the application has taken the receive channel.
@@ -467,7 +490,6 @@ struct KcpConnectionState {
     next_reply: Instant,
     fin_sent: bool,
     fin_acked: bool,
-    abandoned_close_deadline: Option<Instant>,
     closed_until: Option<Instant>,
     reset: bool,
 }
@@ -496,7 +518,6 @@ impl KcpConnectionState {
             next_reply: Instant::now(),
             fin_sent: false,
             fin_acked: false,
-            abandoned_close_deadline: None,
             closed_until: None,
             reset: false,
         }
@@ -1148,26 +1169,20 @@ impl KcpEndpoint {
                         return true;
                     }
 
-                    if state.version == 1 && !state.reset && state.closed_until.is_none() {
-                        if state.abandoned_close_deadline.is_none()
-                            && data
-                                .conn_map
-                                .get(conn_id)
-                                .is_some_and(|conn| conn.write_closed() && conn.read_abandoned())
-                        {
-                            state.abandoned_close_deadline = Some(now + CONTROL_TIMEOUT);
-                        }
-                        if let Some(deadline) = state.abandoned_close_deadline {
-                            if now >= deadline {
-                                // Keep a closed record so late traffic does not
-                                // elicit a reset while the peer may still be reading.
-                                data.conn_map.remove(conn_id);
-                                state.retain_abandoned_close(now);
-                                return true;
-                            } else {
-                                next = next.min(deadline);
-                            }
-                        }
+                    if state.version == 1
+                        && !state.reset
+                        && state.closed_until.is_none()
+                        && data
+                            .conn_map
+                            .remove_if_mut(conn_id, |_, conn| {
+                                conn.abandoned_close_expired(now, &mut next)
+                            })
+                            .is_some()
+                    {
+                        // Keep a closed record so late traffic does not
+                        // elicit a reset while the peer may still be reading.
+                        state.retain_abandoned_close(now);
+                        return true;
                     }
 
                     let closed = state.is_closed()
@@ -1203,12 +1218,12 @@ impl KcpEndpoint {
                             if state.reset || !closed {
                                 conn.close_recv(true);
                             }
-                        }
-                        // A liveness or control timeout can end an abandoned
-                        // close first. Keep the same protection from late packets.
-                        if state.reset && state.abandoned_close_deadline.is_some() {
-                            state.retain_abandoned_close(now);
-                            return true;
+                            // A liveness or control timeout can end an abandoned
+                            // close first. Keep the same protection from late packets.
+                            if state.reset && conn.abandoned_close_deadline.is_some() {
+                                state.retain_abandoned_close(now);
+                                return true;
+                            }
                         }
                     }
                     !remove
@@ -1788,6 +1803,57 @@ mod tests {
     #[tokio::test]
     async fn test_abandoned_close_reclaims_connection_after_peer_fin() {
         assert_abandoned_close_reclaimed(PeerResponse::Fin).await;
+    }
+
+    #[tokio::test]
+    async fn test_half_close_keeps_a_slow_response_while_acks_advance() {
+        use crate::stream::KcpStream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, server, _tasks) = prepare_test().await;
+        let id = connect_test_pair(&client, &server).await;
+        let mut reader = KcpStream::new(&client, id).unwrap();
+        let mut writer = KcpStream::new(&server, id).unwrap();
+        reader.shutdown().await.unwrap();
+        assert_eq!(writer.read(&mut [0]).await.unwrap(), 0);
+
+        let response = vec![0x5a; 2 * 1024 * 1024];
+        for chunk in response.chunks(16 * 1024) {
+            writer.write_all(chunk).await.unwrap();
+        }
+        writer.shutdown().await.unwrap();
+        drop(writer);
+
+        let mut received = vec![0; 512 * 1024];
+        reader.read_exact(&mut received[..1]).await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(CLEANUP_INTERVAL).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::time::advance(CONTROL_TIMEOUT / 2).await;
+        tokio::time::resume();
+
+        let pending = || server.data.conn_map.get(&id).unwrap().kcp.lock().waitsnd();
+        let before = pending();
+        timeout(Duration::from_secs(5), async {
+            reader.read_exact(&mut received[1..]).await.unwrap();
+            while pending() >= before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("response made no progress");
+        assert!(pending() > 0);
+
+        tokio::time::pause();
+        tokio::time::advance(CONTROL_TIMEOUT / 2 + Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::time::resume();
+        assert!(server.data.conn_map.contains_key(&id));
+        timeout(Duration::from_secs(5), reader.read_to_end(&mut received))
+            .await
+            .expect("response did not finish")
+            .unwrap();
+        assert!(received == response);
     }
 
     enum PeerResponse {
